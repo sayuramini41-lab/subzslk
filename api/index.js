@@ -33,9 +33,48 @@ async function getLabelFeed(baseUrl, label) {
 
 // Fetch HTML of a specific post page via ScraperAPI
 async function getHTML(url) {
+  // Try direct first (cheap), fall back to ScraperAPI if blocked.
+  try {
+    const direct = await fetch(url, { headers: { "User-Agent": UA }, timeout: 20000 });
+    if (direct.ok) return direct.text();
+  } catch (_) {}
   const res = await fetch(scraperUrl(url));
   if (!res.ok) throw new Error(`HTTP error: ${res.status}`);
   return res.text();
+}
+
+const UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124 Safari/537.36";
+
+// moviesublk.com moved from Blogger to a Next.js site (no /feeds). Scrape its HTML.
+function parseMovieCards(html) {
+  const $ = cheerio.load(html);
+  const out = [];
+  const seen = new Set();
+  $('article a[href^="/post/"]').each((i, el) => {
+    const href = $(el).attr("href");
+    if (seen.has(href)) return;
+    seen.add(href);
+    const title = ($(el).find("h3").first().text() || $(el).find("img").attr("alt") || "").trim();
+    const image = $(el).find("img").attr("src") || "";
+    if (!title) return;
+    const isSeries = /-s\d+-|season|series|drama/i.test(href);
+    out.push({
+      title,
+      link: `${SITES.movie}${href}`,
+      image,
+      type: isSeries ? "tvshow" : "movie",
+    });
+  });
+  return out;
+}
+
+async function movieSearch(query) {
+  return parseMovieCards(await getHTML(`${SITES.movie}/search?q=${encodeURIComponent(query)}`));
+}
+
+async function movieList(label) {
+  const path = label ? `/category/${encodeURIComponent(label)}` : "/category/latest-update";
+  return parseMovieCards(await getHTML(`${SITES.movie}${path}`));
 }
 
 // Convert a Blogger feed entry to a result item
@@ -79,22 +118,25 @@ module.exports = async function handler(req, res) {
       if (!query)
         return res.status(400).json({ status: false, message: "query param missing" });
 
-      const data = await getFeed(BASE_URL, { q: query });
-      const entries = data.feed.entry || [];
-      const results = entries.map(entryToItem).filter((r) => r.title && r.link);
+      let results;
+      if (site === "movie") {
+        results = await movieSearch(query);
+      } else {
+        const data = await getFeed(BASE_URL, { q: query });
+        results = (data.feed.entry || []).map(entryToItem).filter((r) => r.title && r.link);
+      }
       return res.json({ status: true, site, count: results.length, results });
     }
 
     // ── LIST ─────────────────────────────────────────────────────────────────
     if (action === "list") {
-      let data;
-      if (query) {
-        data = await getLabelFeed(BASE_URL, query);
+      let results;
+      if (site === "movie") {
+        results = await movieList(query);
       } else {
-        data = await getFeed(BASE_URL, {});
+        const data = query ? await getLabelFeed(BASE_URL, query) : await getFeed(BASE_URL, {});
+        results = (data.feed.entry || []).map(entryToItem).filter((r) => r.title && r.link);
       }
-      const entries = data.feed.entry || [];
-      const results = entries.map(entryToItem).filter((r) => r.title && r.link);
       return res.json({ status: true, site, count: results.length, results });
     }
 
@@ -116,6 +158,8 @@ module.exports = async function handler(req, res) {
         const src = $(el).attr("src") || $(el).attr("data-src") || "";
         if (src && !image) image = src;
       });
+
+      if (!image) image = $('meta[property="og:image"]').attr("content") || "";
 
       // Episodes: elements with id starting with "ep-" (skip "ep-grid")
       const episodes = [];
@@ -174,13 +218,23 @@ function extractGdriveLinks($, rawHtml) {
     }
   });
 
+  // New moviesublk.com: links live in escaped JS (e.g. realGdriveDownload = "https://drive.google.com/file/d/ID/view")
+  for (const m of rawHtml.matchAll(/drive\.google\.com\/file\/d\/([A-Za-z0-9_-]{10,})/g)) {
+    const clean = `https://drive.google.com/file/d/${m[1]}/view?usp=sharing`;
+    if (!seen.has(clean) && !found.some((f) => f.original.includes(m[1]))) {
+      seen.add(clean);
+      found.push({ label: "Google Drive", original: clean, direct: toDirect(clean) });
+    }
+  }
+
   const matches = rawHtml.match(/https:\/\/drive\.google\.com\/[^\s"'<>\\]+/g) || [];
   for (const m of matches) {
     const clean = m
       .replace(/\\u003d/g, "=")
       .replace(/\\u0026/g, "&")
       .split("&amp;")[0];
-    if (!seen.has(clean)) {
+    const id = (clean.match(/\/d\/([\w-]+)/) || clean.match(/[?&]id=([\w-]+)/) || [])[1];
+    if (!seen.has(clean) && !(id && found.some((f) => f.original.includes(id)))) {
       seen.add(clean);
       found.push({ label: "Google Drive", original: clean, direct: toDirect(clean) });
     }
